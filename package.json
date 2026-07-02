@@ -1,0 +1,27 @@
+{
+  "name": "code-editor-final",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "axios": "^1.17.0",
+    "bcryptjs": "^3.0.3",
+    "cheerio": "^1.2.0",
+    "cors": "^2.8.6",
+    "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
+    "mysql2": "^3.22.5",
+    "node-forge": "^1.4.0",
+    "openclaw": "^0.0.1",
+    "socket.io": "^4.8.3",
+    "sql.js": "^1.14.1",
+    "sqlite3": "^6.0.1",
+    "ytdl-core": "^4.11.5"
+  }
+}

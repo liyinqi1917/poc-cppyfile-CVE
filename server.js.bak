@@ -1,0 +1,565 @@
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+const path = require('path');
+const { exec } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const socketIo = require('socket.io');
+const axios = require('axios');
+
+const app = express();
+const server = http.createServer(app);
+const io = socketIo(server, { cors: { origin: '*', methods: ['GET', 'POST'] } });
+
+const PORT = 3000;
+const JWT_SECRET = 'mysecret';
+const ADMIN_USER = 'admin';
+const ADMIN_PASS = 'GOODzyz120';
+const DATA_FILE = path.join(__dirname, 'data.json');
+
+// GitHub OAuth 配置
+const GITHUB_CLIENT_ID = 'Ov23liulXEp7379jkqpo';
+const GITHUB_CLIENT_SECRET = '60b05c814b55ae4554268cd8b988b7bc2d445a48';
+const GITHUB_REDIRECT_URI = 'http://39.106.104.97:3000/api/auth/github/callback';
+
+// 数据存储
+let db = {
+    users: [],
+    posts: [],
+    codes: [],
+    repos: [],
+    notes: [],
+    nextId: { user: 1, post: 1, code: 1, repo: 1, note: 1 }
+};
+
+function saveData() { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); }
+function loadData() {
+    if (fs.existsSync(DATA_FILE)) {
+        try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch(e) {}
+    }
+}
+loadData();
+
+app.use(cors());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+function getClientIp(req) {
+    return req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress || req.ip || 'unknown';
+}
+
+// ========== GitHub OAuth 登录 ==========
+// 重定向到 GitHub 授权页面
+app.get('/api/auth/github', (req, res) => {
+    const githubAuthUrl = `https://github.com/login/oauth/authorize?client_id=${GITHUB_CLIENT_ID}&redirect_uri=${encodeURIComponent(GITHUB_REDIRECT_URI)}&scope=user:email`;
+    res.redirect(githubAuthUrl);
+});
+
+// GitHub 回调处理
+app.get('/api/auth/github/callback', async (req, res) => {
+    const { code } = req.query;
+    if (!code) {
+        return res.redirect('/login.html?error=授权失败');
+    }
+    
+    try {
+        // 用 code 换取 access_token
+        const tokenRes = await axios.post('https://github.com/login/oauth/access_token', {
+            client_id: GITHUB_CLIENT_ID,
+            client_secret: GITHUB_CLIENT_SECRET,
+            code: code,
+            redirect_uri: GITHUB_REDIRECT_URI
+        }, {
+            headers: { 'Accept': 'application/json' }
+        });
+        
+        const accessToken = tokenRes.data.access_token;
+        if (!accessToken) {
+            return res.redirect('/login.html?error=获取token失败');
+        }
+        
+        // 用 access_token 获取用户信息
+        const userRes = await axios.get('https://api.github.com/user', {
+            headers: { 'Authorization': `Bearer ${accessToken}` }
+        });
+        
+        const githubUser = userRes.data;
+        const emailRes = await axios.get('https://api.github.com/user/emails', {
+            headers: { 'Authorization': `Bearer ${accessToken}` }
+        });
+        const primaryEmail = emailRes.data.find(e => e.primary)?.email || githubUser.email;
+        
+        // 查找或创建用户
+        let user = db.users.find(u => u.github_id === githubUser.id);
+        if (!user) {
+            user = {
+                id: db.nextId.user++,
+                username: githubUser.login,
+                email: primaryEmail || '',
+                github_id: githubUser.id,
+                avatar: githubUser.avatar_url,
+                role: 'user',
+                bio: githubUser.bio || '',
+                created_at: new Date().toISOString()
+            };
+            db.users.push(user);
+            saveData();
+        }
+        
+        // 生成 JWT token
+        const token = jwt.sign({ userId: user.id, username: user.username, role: user.role }, JWT_SECRET);
+        
+        // 重定向回前端，带 token
+        res.redirect(`/?github_token=${token}`);
+        
+    } catch(e) {
+        console.error('GitHub 登录错误:', e.message);
+        res.redirect('/login.html?error=登录失败');
+    }
+});
+
+// ========== 普通用户 API ==========
+app.post('/api/register', async (req, res) => {
+    const { username, password, email, phone } = req.body;
+    if (db.users.find(u => u.username === username)) {
+        return res.status(400).json({ error: '用户名已存在' });
+    }
+    const hash = await bcrypt.hash(password, 10);
+    const newUser = {
+        id: db.nextId.user++,
+        username, password: hash, email: email || '', phone: phone || '',
+        role: 'user', avatar: `https://api.dicebear.com/7.x/bottts/svg?seed=${username}`,
+        bio: '', created_at: new Date().toISOString()
+    };
+    db.users.push(newUser);
+    saveData();
+    const token = jwt.sign({ userId: newUser.id, username, role: 'user' }, JWT_SECRET);
+    res.json({ token, user: newUser });
+});
+
+app.post('/api/login', async (req, res) => {
+    const { username, password } = req.body;
+    const user = db.users.find(u => u.username === username);
+    if (!user) return res.status(401).json({ error: '用户名不存在' });
+    if (!user.password) return res.status(401).json({ error: '请使用 GitHub 登录' });
+    const valid = await bcrypt.compare(password, user.password);
+    if (!valid) return res.status(401).json({ error: '密码错误' });
+    const token = jwt.sign({ userId: user.id, username: user.username, role: user.role }, JWT_SECRET);
+    res.json({ token, user });
+});
+
+app.post('/api/guest/login', (req, res) => {
+    const guestName = `游客_${Date.now().toString().slice(-6)}`;
+    const newUser = {
+        id: db.nextId.user++,
+        username: guestName, password: '', role: 'guest',
+        avatar: `https://api.dicebear.com/7.x/bottts/svg?seed=${guestName}`,
+        email: '', phone: '', bio: '游客账号', created_at: new Date().toISOString()
+    };
+    db.users.push(newUser);
+    saveData();
+    const token = jwt.sign({ userId: newUser.id, username: guestName, role: 'guest' }, JWT_SECRET);
+    res.json({ token, user: newUser });
+});
+
+app.get('/api/user/:id', (req, res) => {
+    const user = db.users.find(u => u.id === parseInt(req.params.id));
+    if (!user) return res.status(404).json({ error: '用户不存在' });
+    res.json({ id: user.id, username: user.username, avatar: user.avatar, bio: user.bio, email: user.email, created_at: user.created_at });
+});
+
+app.put('/api/user/profile', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const user = db.users.find(u => u.id === decoded.userId);
+        if (!user) return res.status(404).json({ error: '用户不存在' });
+        const { bio, avatar, email, phone } = req.body;
+        if (bio) user.bio = bio;
+        if (avatar) user.avatar = avatar;
+        if (email) user.email = email;
+        if (phone) user.phone = phone;
+        saveData();
+        res.json({ message: '更新成功', user });
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+// ========== 博客 API ==========
+app.get('/api/posts', (req, res) => {
+    res.json(db.posts.sort((a,b) => new Date(b.created_at) - new Date(a.created_at)));
+});
+
+app.get('/api/posts/:id', (req, res) => {
+    const post = db.posts.find(p => p.id === parseInt(req.params.id));
+    if (post) post.views = (post.views || 0) + 1;
+    res.json(post);
+});
+
+app.post('/api/posts', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const { heading, content, category, tags } = req.body;
+        const newPost = {
+            id: db.nextId.post++,
+            heading: heading, content: content,
+            author: decoded.username, user_id: decoded.userId,
+            category: category || '生活', tags: tags || '',
+            views: 0, created_at: new Date().toISOString()
+        };
+        db.posts.unshift(newPost);
+        saveData();
+        res.json(newPost);
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+app.delete('/api/posts/:id', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const idx = db.posts.findIndex(p => p.id === parseInt(req.params.id));
+        if (idx !== -1 && (db.posts[idx].user_id === decoded.userId || decoded.role === 'admin')) {
+            db.posts.splice(idx, 1);
+            saveData();
+        }
+        res.json({ message: '已删除' });
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+// ========== 代码编辑器 API ==========
+app.post('/api/execute', (req, res) => {
+    const { code, language } = req.body;
+    if (language === 'javascript') {
+        let output = '', logs = [];
+        const orig = console.log;
+        console.log = (...a) => logs.push(a.join(' '));
+        try {
+            const result = eval(code);
+            output = logs.join('\n');
+            if (result !== undefined && !logs.length) output = String(result);
+        } catch(e) { output = '错误: ' + e.message; }
+        console.log = orig;
+        return res.json({ output: output || '(无输出)' });
+    }
+    if (language === 'python') {
+        const tmp = `/tmp/py_${Date.now()}.py`;
+        fs.writeFileSync(tmp, code);
+        exec(`python3 ${tmp}`, { timeout: 5000 }, (err, stdout, stderr) => {
+            fs.unlinkSync(tmp);
+            res.json({ output: err ? (stderr || err.message) : (stdout || '(无输出)') });
+        });
+        return;
+    }
+    res.json({ output: '仅支持 JavaScript 和 Python' });
+});
+
+app.post('/api/codes', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const { title, code, language } = req.body;
+        const newCode = {
+            id: db.nextId.code++, title, code, language,
+            user_id: decoded.userId, created_at: new Date().toISOString()
+        };
+        db.codes.push(newCode);
+        saveData();
+        res.json(newCode);
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+app.get('/api/codes', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const myCodes = db.codes.filter(c => c.user_id === decoded.userId);
+        res.json(myCodes);
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+// ========== 管理后台 API ==========
+app.get('/api/admin/users', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+        res.json(db.users.map(u => ({ id: u.id, username: u.username, email: u.email, role: u.role, created_at: u.created_at })));
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+app.delete('/api/admin/users/:id', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+        const id = parseInt(req.params.id);
+        db.users = db.users.filter(u => u.id !== id && u.username !== 'admin');
+        saveData();
+        res.json({ message: '已删除' });
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+
+app.get('/api/stats', (req, res) => {
+    res.json({ users: db.users.length, posts: db.posts.length });
+});
+
+// ========== 初始化管理员 ==========
+const initAdmin = async () => {
+    if (!db.users.find(u => u.username === ADMIN_USER)) {
+        const hash = await bcrypt.hash(ADMIN_PASS, 10);
+        db.users.push({
+            id: db.nextId.user++,
+            username: ADMIN_USER, password: hash, role: 'admin',
+            avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=admin',
+            email: 'admin@code.com', bio: '系统管理员', created_at: new Date().toISOString()
+        });
+        saveData();
+        console.log('✅ 管理员已创建');
+    }
+};
+
+// ========== 前端路由 ==========
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.get('/login.html', (req, res) => res.sendFile(path.join(__dirname, 'public', 'login.html')));
+app.get('/register.html', (req, res) => res.sendFile(path.join(__dirname, 'public', 'register.html')));
+app.get('/editor', (req, res) => res.sendFile(path.join(__dirname, 'public', 'editor.html')));
+app.get('/blog', (req, res) => res.sendFile(path.join(__dirname, 'public', 'blog.html')));
+app.get('/profile', (req, res) => res.sendFile(path.join(__dirname, 'public', 'profile.html')));
+app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+app.get('/tools', (req, res) => res.sendFile(path.join(__dirname, 'public', 'tools.html')));
+app.get('/security', (req, res) => res.sendFile(path.join(__dirname, 'public', 'security.html')));
+app.get('/security/crawler', (req, res) => res.sendFile(path.join(__dirname, 'public', 'security-crawler.html')));
+app.get('/github', (req, res) => res.sendFile(path.join(__dirname, 'public', 'github.html')));
+app.get('/about', (req, res) => res.sendFile(path.join(__dirname, 'public', 'about.html')));
+
+initAdmin().then(() => {
+    server.listen(PORT, '0.0.0.0', () => {
+        console.log('');
+        console.log('========================================');
+        console.log('✅ CodeForge 已启动');
+        console.log('========================================');
+        console.log(`访问: http://39.106.104.97:${PORT}`);
+        console.log(`管理员: ${ADMIN_USER} / ${ADMIN_PASS}`);
+        console.log(`GitHub 登录已配置`);
+        console.log('========================================');
+    });
+});
+app.get('/api/me', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const user = db.users.find(u => u.id === decoded.userId);
+        if (!user) return res.status(404).json({ error: '用户不存在' });
+        res.json({ id: user.id, username: user.username, role: user.role, avatar: user.avatar, email: user.email });
+    } catch(e) { res.status(401).json({ error: 'Token无效' }); }
+});
+app.get('/editor-enhanced', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'editor-enhanced.html')); });
+
+app.get('/maintenance', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'maintenance.html')); });
+
+// ========== 维护面板 API ==========
+app.post('/api/maintenance/verify', (req, res) => {
+    const { token, key } = req.body;
+    if (key !== 'LYQ_MAINTENANCE_2024_7xK9pQ2mR') return res.status(401).json({ success: false, error: '维护密钥错误' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ success: false, error: '需要管理员权限' });
+        res.json({ success: true, message: '验证通过', user: decoded.username });
+    } catch(e) {
+        res.status(401).json({ success: false, error: 'Token无效' });
+    }
+});
+
+app.get('/api/maintenance/files', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    const key = req.headers['x-maintenance-key'];
+    if (!token || key !== 'LYQ_MAINTENANCE_2024_7xK9pQ2mR') return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+        const dir = req.query.dir || '/root/code-editor-final';
+        const files = fs.readdirSync(dir).map(f => {
+            const stat = fs.statSync(path.join(dir, f));
+            return { name: f, path: path.join(dir, f), isDirectory: stat.isDirectory(), size: stat.size };
+        });
+        res.json({ success: true, files, currentDir: dir });
+    } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/maintenance/file', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    const key = req.headers['x-maintenance-key'];
+    if (!token || key !== 'LYQ_MAINTENANCE_2024_7xK9pQ2mR') return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+        const filePath = req.query.path;
+        if (!filePath.startsWith('/root/code-editor-final')) return res.status(403).json({ error: '禁止访问' });
+        const content = fs.readFileSync(filePath, 'utf8');
+        res.json({ success: true, content });
+    } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/maintenance/file', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    const key = req.headers['x-maintenance-key'];
+    if (!token || key !== 'LYQ_MAINTENANCE_2024_7xK9pQ2mR') return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+        const { path: filePath, content } = req.body;
+        if (!filePath.startsWith('/root/code-editor-final')) return res.status(403).json({ error: '禁止访问' });
+        fs.writeFileSync(filePath, content, 'utf8');
+        res.json({ success: true, message: '保存成功' });
+    } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/maintenance/exec', (req, res) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    const key = req.headers['x-maintenance-key'];
+    if (!token || key !== 'LYQ_MAINTENANCE_2024_7xK9pQ2mR') return res.status(401).json({ error: '未授权' });
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+        const { command } = req.body;
+        exec(command, { timeout: 10000 }, (error, stdout, stderr) => {
+            res.json({ output: stdout || stderr || (error ? error.message : '') });
+        });
+    } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/chat', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'chat.html')); });
+app.get('/repos', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'repos.html')); });
+app.get('/qa', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'qa.html')); });
+app.get('/trending', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'trending.html')); });
+app.get('/notes', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'notes.html')); });
+app.get('/schedule', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'schedule.html')); });
+app.get('/files', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'files.html')); });
+app.get('/music', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'music.html')); });
+app.get('/stickers', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'stickers.html')); });
+app.get('/challenge/sql-basic', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'challenge-sql-basic.html')); });
+app.get('/challenge/sql-union', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'challenge-sql-union.html')); });
+app.get('/challenge/sql-blind', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'challenge-sql-blind.html')); });
+app.get('/challenge/xss-reflected', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'challenge-xss-reflected.html')); });
+app.get('/challenge/xss-stored', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'challenge-xss-stored.html')); });
+app.get('/challenge/cmd-exec', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'challenge-cmd-exec.html')); });
+
+// ========== YouTube 转播站 API ==========
+// 使用免费的 Invidious API（无需 API Key）
+const YOUTUBE_API = 'https://invidious.io';
+
+// 搜索视频
+app.get('/api/youtube/search', async (req, res) => {
+    const { q, limit = 20 } = req.query;
+    if (!q) return res.status(400).json({ error: '请输入搜索内容' });
+    
+    // 使用多个备用实例
+    const instances = [
+        'https://yewtu.be',
+        'https://invidious.snopyta.org',
+        'https://inv.riverside.rocks',
+        'https://invidious.privacydev.net'
+    ];
+    
+    for (const instance of instances) {
+        try {
+            const response = await axios.get(`${instance}/api/v1/search`, {
+                params: { q, type: 'video', sort: 'relevance', page: 1 },
+                timeout: 8000
+            });
+            
+            const videos = response.data.slice(0, limit).map(v => ({
+                id: v.videoId,
+                title: v.title || '无标题',
+                channel: v.author || '未知作者',
+                thumbnail: v.videoThumbnails?.[0]?.url || `https://img.youtube.com/vi/${v.videoId}/mqdefault.jpg`,
+                views: v.viewCount ? `${(v.viewCount / 10000).toFixed(0)}万` : '--'
+            }));
+            
+            return res.json({ success: true, videos });
+        } catch(e) {
+            continue;
+        }
+    }
+    
+    // 备用：使用 YouTube 直接 API（不需要 key 的简化版）
+    try {
+        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+        const response = await axios.get(searchUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        
+        // 提取视频 ID（简单正则）
+        const videoIds = [...response.data.matchAll(/\/watch\?v=([a-zA-Z0-9_-]{11})/g)].slice(0, limit);
+        const videos = [...new Map(videoIds.map(m => [m[1], m[1]])).keys()].map(id => ({
+            id,
+            title: '视频标题',
+            channel: 'YouTube',
+            thumbnail: `https://img.youtube.com/vi/${id}/mqdefault.jpg`,
+            views: '--'
+        }));
+        
+        res.json({ success: true, videos });
+    } catch(e) {
+        // 最后备用：返回预设热门视频
+        const fallbackVideos = [
+            { id: 'dQw4w9WgXcQ', title: 'Rick Astley - Never Gonna Give You Up', channel: 'Rick Astley', thumbnail: 'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg', views: '14亿' },
+            { id: 'kJQP7kiw5Fk', title: 'Luis Fonsi - Despacito ft. Daddy Yankee', channel: 'Luis Fonsi', thumbnail: 'https://img.youtube.com/vi/kJQP7kiw5Fk/mqdefault.jpg', views: '82亿' },
+            { id: 'JGwWNGJdvx8', title: 'Ed Sheeran - Shape of You', channel: 'Ed Sheeran', thumbnail: 'https://img.youtube.com/vi/JGwWNGJdvx8/mqdefault.jpg', views: '62亿' },
+            { id: 'RlNhD0oS5pk', title: 'Baby Shark Dance', channel: 'Pinkfong', thumbnail: 'https://img.youtube.com/vi/RlNhD0oS5pk/mqdefault.jpg', views: '138亿' }
+        ];
+        res.json({ success: true, videos: fallbackVideos });
+    }
+});
+
+// 获取热门视频
+app.get('/api/youtube/trending', async (req, res) => {
+    const instances = [
+        'https://yewtu.be',
+        'https://invidious.snopyta.org',
+        'https://inv.riverside.rocks'
+    ];
+    
+    for (const instance of instances) {
+        try {
+            const response = await axios.get(`${instance}/api/v1/trending`, {
+                params: { type: 'video', page: 1 },
+                timeout: 8000
+            });
+            
+            const videos = response.data.slice(0, 20).map(v => ({
+                id: v.videoId,
+                title: v.title || '无标题',
+                channel: v.author || '未知作者',
+                thumbnail: v.videoThumbnails?.[0]?.url || `https://img.youtube.com/vi/${v.videoId}/mqdefault.jpg`,
+                views: v.viewCount ? `${(v.viewCount / 10000).toFixed(0)}万` : '--'
+            }));
+            
+            return res.json({ success: true, videos });
+        } catch(e) {
+            continue;
+        }
+    }
+    
+    // 备用：返回预设热门
+    const fallbackVideos = [
+        { id: 'dQw4w9WgXcQ', title: 'Rick Astley - Never Gonna Give You Up', channel: 'Rick Astley', thumbnail: 'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg', views: '14亿' },
+        { id: 'kJQP7kiw5Fk', title: 'Luis Fonsi - Despacito ft. Daddy Yankee', channel: 'Luis Fonsi', thumbnail: 'https://img.youtube.com/vi/kJQP7kiw5Fk/mqdefault.jpg', views: '82亿' },
+        { id: 'JGwWNGJdvx8', title: 'Ed Sheeran - Shape of You', channel: 'Ed Sheeran', thumbnail: 'https://img.youtube.com/vi/JGwWNGJdvx8/mqdefault.jpg', views: '62亿' },
+        { id: 'RlNhD0oS5pk', title: 'Baby Shark Dance', channel: 'Pinkfong', thumbnail: 'https://img.youtube.com/vi/RlNhD0oS5pk/mqdefault.jpg', views: '138亿' },
+        { id: '3JZ4pnNtyxQ', title: 'PSY - GANGNAM STYLE', channel: 'PSY', thumbnail: 'https://img.youtube.com/vi/3JZ4pnNtyxQ/mqdefault.jpg', views: '48亿' },
+        { id: 'pRpeEdMmmQ0', title: 'Mark Ronson - Uptown Funk ft. Bruno Mars', channel: 'Mark Ronson', thumbnail: 'https://img.youtube.com/vi/pRpeEdMmmQ0/mqdefault.jpg', views: '51亿' }
+    ];
+    res.json({ success: true, videos: fallbackVideos });
+});
+app.get('/youtube', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'youtube.html')); });
